@@ -143,6 +143,35 @@ async function callGemini(
     : { status: response.status, text: null, error: "The model didn't return any text." };
 }
 
+const BUSY = new Set([429, 500, 503]);
+const RETRY_DELAYS_MS = [1500, 3000, 4500, 6000];
+// Google's always-current Flash aliases, tried only if the chosen model stays overloaded.
+const BUSY_FALLBACKS = ["gemini-flash-latest", "gemini-flash-lite-latest"];
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Gemini often answers "high demand" for a few seconds at a time. Retry with short waits,
+// then fall back to another Flash model, before reporting the step as failed.
+async function callGeminiWithRetry(
+  modelIdentifier: string,
+  temperature: number,
+  prompt: string,
+  image: ChainImage | null
+): Promise<ModelCall> {
+  let result = await callGemini(modelIdentifier, temperature, prompt, image);
+  for (const delay of RETRY_DELAYS_MS) {
+    if (!BUSY.has(result.status)) return result;
+    await sleep(delay);
+    result = await callGemini(modelIdentifier, temperature, prompt, image);
+  }
+  if (!BUSY.has(result.status)) return result;
+  for (const fallback of BUSY_FALLBACKS) {
+    if (fallback === modelIdentifier) continue;
+    const attempt = await callGemini(fallback, temperature, prompt, image);
+    if (attempt.text) return attempt;
+  }
+  return result;
+}
+
 async function callModel(
   providerName: string,
   modelIdentifier: string,
@@ -151,7 +180,7 @@ async function callModel(
   image: ChainImage | null
 ): Promise<ModelCall> {
   if (providerName.trim().toLowerCase() === "google") {
-    return callGemini(modelIdentifier, temperature, prompt, image);
+    return callGeminiWithRetry(modelIdentifier, temperature, prompt, image);
   }
   return {
     status: 501,
